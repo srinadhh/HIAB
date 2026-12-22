@@ -13,6 +13,7 @@ HIAB is an AI financial assistant that aims to help people manage subscriptions,
 - [Architecture](#architecture)
 - [Functional requirements](#functional-requirements)
 - [Transaction lifecycle](#transaction-lifecycle)
+- [System models](#system-models)
 - [Security and threat model](#security-and-threat-model)
 - [User experience](#user-experience)
 - [Proposed technology stack](#proposed-technology-stack)
@@ -203,36 +204,954 @@ Explore AP2 and delegated-payment interoperability only after the trust model an
 
 ## Transaction lifecycle
 
-```mermaid
-stateDiagram-v2
-    [*] --> Proposed
-    Proposed --> Denied: Invalid or outside mandate
-    Proposed --> AwaitingApproval: Reservation created; ask
-    Proposed --> Reserved: Reservation created; allow
-    AwaitingApproval --> Reserved: Exact approval and revalidation
-    AwaitingApproval --> Cancelled: Rejection, expiry or revoke
-    Reserved --> Cancelled: Expiry or stop before dispatch
-    Reserved --> Dispatched: Revalidated durable execution
-    Dispatched --> Authorized: Rail authorization confirmed
-    Dispatched --> Unknown: Ambiguous outcome
-    Dispatched --> Failed: Definitive failure
-    Authorized --> Captured: Rail confirmation
-    Authorized --> Cancelled: Provider confirms cancel
-    Authorized --> Unknown: Ambiguous outcome
-    Captured --> Settled: Settlement confirmed
-    Captured --> Unknown: Ambiguous outcome
-    Unknown --> Unknown: No conclusive evidence; retain hold
-    Unknown --> Authorized: Provider confirms authorization
-    Unknown --> Captured: Provider confirms capture
-    Unknown --> Settled: Provider confirms settlement
-    Unknown --> Failed: Provider proves failure
-    Unknown --> Cancelled: Provider proves cancellation
-    Settled --> RefundReview: User raises dispute or stop review
-    RefundReview --> Refunded: Provider confirms refund
-    RefundReview --> Settled: Review closed without refund
-```
+The payment statechart is in [Diagram 01](#diagram-01--statechart-payment-operation). The statechart is the proposed operation lifecycle; accounting and operational case status remain separate, and the provider's verified evidence is authoritative for economic outcomes.
 
 States and transitions are explicit and durable; only authenticated, validated events advance rail state. A rejected/expired pending approval and an ambiguous dispatched payment are different situations. Keep accounting history and financial state distinct from operational work status.
+
+## System models
+
+These are **proposed design models**, not diagrams reverse-engineered from implemented services. They use GitHub-rendered Mermaid so that they can be reviewed and revised with the requirements. State and sequence diagrams use native Mermaid notation; the use case, activity, communication, interaction overview, object, component and deployment views use flowchart-based UML-style notation (not strict UML/XMI). DFD means **data flow diagram**. The original architecture overview shows the product at a glance; the models below refine its behavior and constraints.
+
+### Modeling conventions and invariants
+
+- **User** owns a spending mandate; **agent** is a separately authenticated, scoped principal. The assistant and its external research inputs are untrusted. Only the control layer may decide, sign or make a dispatch eligible. No LLM has a payment credential or private key.
+- An immutable **PaymentIntent** is distinct from a **PaymentOperation** (the one logical charge), its attempts, authorization/consent evidence, hierarchical holds, and provider receipts. The same logical operation has one stable provider idempotency key; retries never invent a new logical charge.
+- All amount arithmetic uses integer minor units and an explicit currency. New requests are denied if a mandatory control is unavailable. Verify ownership, destination, active policy, stop epoch and all budgets; reserve atomically before an ASK approval is opened or an ALLOW is signed. Hard denials never become ALLOW through risk scoring.
+- The control database commits authoritative decisions, holds, state versions, audit events and outbox work together where applicable. A durable dispatch-claim record precedes the network call; after a crash at that boundary the worker first reconciles. A timeout is not evidence of a failed payment.
+- A stop commits a monotonically increasing scoped epoch and blocks **new** dispatch admission. An already admitted or in-flight call may finish. The mock receiver independently verifies the authoritative epoch at acceptance and deduplicates the nonce and provider key atomically. Real-provider support for equivalent fencing must be verified, not assumed.
+- Provider state advances only on verified, correlated evidence. Duplicate messages return the existing result without new spending. Ambiguous charges retain their exposure; confirmed economic effects update the ledger once. Refund requests are separate linked operations, not deletion of the original payment.
+
+### Diagram 01 — Statechart: payment operation
+
+This extends the [transaction lifecycle](#transaction-lifecycle) with explicit durable preparation and dispatch admission. Cancellation or expiry before dispatch releases the eligible hold; cancellation after dispatch requires provider evidence. An isolated signer issues authorization only after final revalidation. The Unknown state retains the last confirmed provider phase and financial exposure.
+
+```mermaid
+stateDiagram-v2
+    direction TB
+    [*] --> Proposed
+    Proposed --> Denied: Identity / destination / policy / budget fails
+    Proposed --> AwaitingApproval: Hold committed; ASK
+    Proposed --> Reserved: Hold committed; ALLOW
+    AwaitingApproval --> Reserved: Exact consent and revalidation
+    AwaitingApproval --> Cancelled: Reject / expire / revoke / stop
+    Reserved --> Prepared: Revalidate; sign; persist outbox
+    Reserved --> Cancelled: Hold expires / mandate revoked / stop
+    Prepared --> Cancelled: No dispatch admitted; stop or expiry
+    Prepared --> Dispatched: Durable claim; epoch and policy valid
+    Dispatched --> Authorized: Verified authorization receipt
+    Dispatched --> Captured: Direct capture confirmed
+    Dispatched --> Settled: Direct settlement confirmed
+    Dispatched --> Failed: Definitive no-charge failure
+    Dispatched --> Unknown: Crash / timeout / lost response
+    Authorized --> Captured: Verified capture
+    Authorized --> Cancelled: Provider confirms cancellation
+    Authorized --> Unknown: Capture or cancellation uncertain
+    Captured --> Settled: Verified settlement
+    Captured --> Unknown: Settlement uncertain
+    Unknown --> Unknown: Poll or review; retain exposure
+    Unknown --> Authorized: Verified authorization
+    Unknown --> Captured: Verified capture
+    Unknown --> Settled: Verified settlement
+    Unknown --> Failed: Proof of no charge; no known prior debit
+    Unknown --> Cancelled: Proof of cancellation; no known prior debit
+    Settled --> RefundReview: User report or stop review
+    RefundReview --> Settled: No confirmed refund and no prior refund
+    RefundReview --> PartiallyRefunded: No new refund but prior partial refund
+    RefundReview --> PartiallyRefunded: Confirmed partial refund
+    RefundReview --> Refunded: Confirmed full refund
+    PartiallyRefunded --> RefundReview: Additional refund requested
+    Denied --> [*]
+    Cancelled --> [*]
+    Failed --> [*]
+    Refunded --> [*]
+```
+
+An idempotent retry of an ambiguous dispatch is permitted only under the provider contract and with a valid authorization/epoch, after status lookup; otherwise continue reconciliation or route to human review. A refund review is a presentation/operational state layered over the confirmed payment, with its own lifecycle and cumulative refund amount. No transition may erase a known capture or settlement or regress a confirmed provider phase. Partial refunds credit only the confirmed refundable amount according to the accounting policy; they do not silently restore original-period spending authority.
+
+### Diagram 02 — Activity: propose, decide, execute and recover
+
+Every rejected or timed-out path writes an audit event and appropriate notification. The user can freeze agents or mandates independently of this workflow; the fence is checked at each privileged action.
+
+```mermaid
+flowchart TD
+    START((Start)) --> IN["Agent submits typed intent + scoped idempotency key"]
+    IN --> AUTH{"Authenticated tenant and agent?"}
+    AUTH -->|No| DENY["Deny; record safe reason"]
+    AUTH -->|Yes| DUP{"Existing operation/key?"}
+    DUP -->|Same request| OLD["Return existing status; no second hold"]
+    DUP -->|Different request| DENY
+    DUP -->|New| VERIFY["Resolve merchant, destination and quote independently"]
+    VERIFY --> HARD{"Verified destination; active mandate; stop clear; all hard limits?"}
+    HARD -->|No| DENY
+    HARD -->|Yes| HOLD["Lock scopes; check and reserve amount atomically"]
+    HOLD -->|Insufficient / conflict unresolved| DENY
+    HOLD -->|Committed| RISK{"Deterministic risk: ALLOW / ASK / DENY"}
+    RISK -->|DENY| RELEASE["Cancel unsubmitted operation; release eligible hold"]
+    RISK -->|ASK| PROMPT["Notify user; show verified exact intent"]
+    PROMPT --> APPROVE{"Bound step-up consent before expiry?"}
+    APPROVE -->|Reject / expire / revoke| RELEASE
+    APPROVE -->|Approve| RECHECK
+    RISK -->|ALLOW| RECHECK{"Revalidate intent, policy version, hold and stop epoch"}
+    RECHECK -->|Invalid| RELEASE
+    RECHECK -->|Valid| PREP["Signer issues short-lived token; commit outbox"]
+    PREP --> CLAIM{"Durably admit dispatch under current epoch?"}
+    CLAIM -->|No, not dispatched| RELEASE
+    CLAIM -->|Yes| RAIL["Receiver verifies intent, signature, scope, expiry, epoch and nonce"]
+    RAIL --> RESULT{"Verified conclusive outcome?"}
+    RESULT -->|Yes| UPDATE["Advance state and post ledger effects once"]
+    RESULT -->|No| UNKNOWN["Mark Unknown; retain exposure"]
+    UNKNOWN --> RECON["Verify callbacks; query provider; deduplicate events"]
+    RECON --> PROOF{"Authoritative evidence?"}
+    PROOF -->|Yes| UPDATE
+    PROOF -->|No| REVIEW["Bounded retry only if safe; otherwise human review"]
+    REVIEW --> RECON
+    UPDATE --> ALERT["Audit + receipt/status; notify user; agent gets scoped status"]
+    RELEASE --> ALERT
+    DENY --> ALERT
+    OLD --> END((End or await further status))
+    ALERT --> END
+```
+
+### Diagram 03 — Use case: actors and system boundary
+
+The user and operations reviewer have distinct authority. Reviewers can investigate and reconcile permitted cases, but cannot approve payments in the user's place or expand mandates. Provider and messaging services are external supporting actors. Dashed arrows indicate required included use cases or conditional extensions, not chronological steps.
+
+```mermaid
+flowchart LR
+    USER["Actor: authenticated user"]
+    AGENT["Actor: scoped AI agent"]
+    OPS["Actor: authorized operations reviewer"]
+    RAIL["Actor: mock / authorized payment provider"]
+    PUSH["Actor: notification provider"]
+    IDP["Actor: identity / authenticator service"]
+    subgraph HIAB["HIAB control boundary"]
+        direction TB
+        MAN(["Create / version / revoke mandate"])
+        RESEARCH(["Research purchases / view scoped status"])
+        PAY(["Propose payment"])
+        CHECK(["Verify identity, payee, limits and risk"])
+        ASK(["Approve / reject bound intent"])
+        EXEC(["Authorize and execute logical payment"])
+        READ(["View spending, activity and receipts"])
+        SUB(["Manage subscriptions and renewals"])
+        STOP(["Freeze / reactivate with consent"])
+        REPORT(["Report suspicious payment / request dispute review"])
+        REC(["Reconcile uncertain payment / investigate"])
+        NOTIFY(["Receive / deliver security alerts"])
+        AUDIT(["Record audit event"])
+    end
+    USER --- MAN
+    USER --- ASK
+    USER --- READ
+    USER --- SUB
+    USER --- STOP
+    USER --- REPORT
+    USER --- NOTIFY
+    AGENT --- RESEARCH
+    AGENT --- PAY
+    OPS --- REC
+    RAIL --- EXEC
+    RAIL --- REC
+    PUSH --- NOTIFY
+    IDP --- CHECK
+    IDP --- ASK
+    PAY -.->|include| CHECK
+    ASK -.->|extend when ASK| PAY
+    EXEC -.->|include final check| CHECK
+    SUB -.->|include for HIAB renewal| PAY
+    REPORT -.->|include| REC
+    STOP -.->|include in-flight review| REC
+    EXEC -.->|include| AUDIT
+    MAN -.->|include| AUDIT
+    STOP -.->|include| AUDIT
+    REC -.->|include| AUDIT
+    NOTIFY -.->|include event reference| AUDIT
+```
+
+### Diagram 04a — Data flow: Level 0 context
+
+Only one logical HIAB process is shown. Arrow labels identify exchanged data, not control sequence. The agent never communicates directly with a rail through HIAB's production credentials.
+
+```mermaid
+flowchart LR
+    U["User"]
+    A["AI agent"]
+    O["Operations reviewer"]
+    I["Identity / authenticator"]
+    M["Payee / quote directory"]
+    P["Payment provider"]
+    N["Notification service"]
+    H(("0. HIAB"))
+    U -->|"Mandate changes, exact consent, stop, reports"| H
+    H -->|"Verified intent, balance view, activity, alerts"| U
+    A -->|"Scoped requests, typed intents"| H
+    H -->|"Permitted mandates, decision and status"| A
+    O -->|"Authorized reconciliation / case actions"| H
+    H -->|"Redacted case data and evidence"| O
+    H -->|"Session / consent challenge"| I
+    I -->|"Verified principal / assertion"| H
+    H -->|"Payee / quote lookup"| M
+    M -->|"Canonical destination and verified quote"| H
+    H -->|"Bound authorization, payment / status / refund request"| P
+    P -->|"Authenticated receipt, callback, status"| H
+    H -->|"Redacted notification and event reference"| N
+    N -->|"Delivery acknowledgment"| H
+```
+
+### Diagram 04b — Data flow: Level 1 decomposition
+
+This decomposes process 0 without creating new external flows. D1–D8 are logical stores; D1–D7 may share PostgreSQL in the MVP but require scoped access and explicit transactional boundaries. D8 is independently retained/protected; rail storage is outside HIAB.
+
+```mermaid
+flowchart TD
+    U["User"]
+    A["AI agent"]
+    O["Operations reviewer"]
+    IDP["Identity / authenticator"]
+    DIR["Payee / quote directory"]
+    RAIL["Payment provider"]
+    PUSH["Notification service"]
+    subgraph HIAB["0. HIAB"]
+        P1(("1. Identity, mandate and user control"))
+        P2(("2. Intent intake and destination validation"))
+        P3(("3. Policy, risk, holds and exact consent"))
+        P4(("4. Sign and durable dispatch"))
+        P5(("5. Receipt verification and reconciliation"))
+        P6(("6. Subscription and research service"))
+        P7(("7. Audit, activity and notifications"))
+        D1[("D1 Principals, mandates, epochs")]
+        D2[("D2 Immutable intents and idempotency")]
+        D3[("D3 Budget holds and ledger")]
+        D4[("D4 Approval / token evidence")]
+        D5[("D5 Outbox, attempts, receipts, cases")]
+        D6[("D6 Subscriptions")]
+        D7[("D7 Events, inbox, alert delivery")]
+        D8[("D8 Independent audit checkpoints")]
+    end
+    U -->|Mandate / stop| P1
+    U -->|Consent| P3
+    U -->|Reports| P5
+    U -->|Subscription preferences| P6
+    P7 -->|Status, activity, prompts, alerts| U
+    A -->|Typed intent| P2
+    A -->|Research / scoped query| P6
+    P6 -->|Scoped status and permitted mandates| A
+    P6 -->|Verified renewal proposal| P2
+    O -->|Authorized review action| P5
+    P5 -->|Case evidence| O
+    P1 -->|Auth challenge| IDP
+    IDP -->|Verified assertion| P1
+    P3 -->|Step-up challenge| IDP
+    IDP -->|Bound assertion| P3
+    P1 <-->|Principals, versions, fence| D1
+    P1 -->|Revocation / stop event| P5
+    D1 -->|Active identity, policy, epoch| P2
+    P2 -->|Lookup| DIR
+    DIR -->|Canonical destination / quote| P2
+    P2 <-->|Intent / duplicate lookup| D2
+    P2 -->|Canonical intent| P3
+    D1 -->|Rules and stop state| P3
+    P3 <-->|Atomic reserve / release| D3
+    P3 <-->|Intent-bound decision / approval| D4
+    P3 -->|Eligible authorization context| P4
+    D1 -->|Current version and epoch| P4
+    D3 -->|Hold proof| P4
+    D4 -->|Consent proof| P4
+    P4 <-->|Prepared token / outbox / attempt| D5
+    P4 -->|Bound payment request| RAIL
+    RAIL -->|Authenticated callback / receipt| P5
+    P5 <-->|Status / cancel / refund requests and responses| RAIL
+    P5 <-->|Receipts, cases, transitions| D5
+    P5 <-->|Confirmed ledger effects / hold release| D3
+    P6 <-->|Renewal and cancellation records| D6
+    D1 -->|Mandate scope| P6
+    D5 -->|Execution status| P6
+    P1 -->|Security events| P7
+    P2 -->|Intent / reject events| P7
+    P3 -->|Decision / consent events| P7
+    P4 -->|Authorization / dispatch events| P7
+    P5 -->|Receipt / recovery events| P7
+    P6 -->|Renewal / research events| P7
+    P7 <-->|Ordered event / delivery record| D7
+    P7 -->|Signed checkpoints| D8
+    P7 -->|Redacted payload / event ID| PUSH
+    PUSH -->|Delivery receipt| P7
+```
+
+### Diagram 05a — Sequence: payment authorization and execution
+
+Use a stable request hash and operation key before reserving; the transaction that creates an operation also records the resulting hard-check decision and hold. The ASK path may wait without keeping an SQL lock open. Approval must bind to the exact immutable intent. The signed artifact is internal to the execution boundary, not returned to the agent.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor A as AI agent
+    participant C as Control API
+    participant V as Payee resolver
+    participant DB as Control DB
+    actor U as User
+    participant S as Isolated signer
+    participant W as Execution worker
+    participant R as Mock rail
+    participant N as Audit / notifier
+
+    A->>C: propose(intent, scoped key)
+    C->>DB: authenticate, ownership, find operation
+    alt Duplicate same request
+        DB-->>C: Original operation and status
+        C-->>A: Original status
+    else Same key with different request
+        C->>N: Record rejection
+        C-->>A: Idempotency conflict
+    else New request
+        C->>V: Resolve destination and quote
+        V-->>C: Verified canonical identifiers or failure
+        C->>DB: Atomic hard checks + reservation + risk decision + audit
+        alt DENY
+            DB-->>C: Reason; no active hold
+            C->>N: Denial event
+            C-->>A: Denied
+        else ASK or ALLOW
+            DB-->>C: Immutable intent and committed hold
+            opt ASK
+                C->>N: Durable approval alert
+                N-->>U: Open trusted approval interface
+                U->>C: Exact approval or rejection + step-up assertion
+                C->>DB: Verify challenge, digest, expiry, policy and record consent
+            end
+            C->>DB: Revalidate hold, policy, consent and stop epoch
+            alt Invalid, expired, cancelled or denied
+                C->>DB: Terminal pre-dispatch cancellation and eligible release
+                DB-->>C: Cancelled
+                C->>N: Status event
+                C-->>A: Cancelled
+            else Eligible
+                C->>S: Sign bound intent and authorization context
+                S->>DB: Check authoritative scope, version and epoch
+                S-->>C: Short-lived signed token
+                C->>DB: Persist token reference, outbox and audit with recheck
+                C-->>A: Accepted; status only
+                W->>DB: Claim dispatch, compare epoch, persist attempt
+                alt Claim or security check fails
+                    W->>DB: Cancel if provably unsubmitted; otherwise reconcile
+                    W->>N: Status event
+                else Admitted
+                    W->>R: Pay with token and stable provider key
+                    R->>R: Verify exact fields, epoch, signature and expiry; dedup key / nonce
+                    R-->>W: Verified receipt or ambiguous result
+                    W->>DB: Persist evidence; post effect once or mark Unknown
+                    W->>N: Durable status / receipt alert
+                    N-->>U: Status plus transaction reference
+                end
+            end
+        end
+    end
+```
+
+### Diagram 05b — Sequence: interruption, emergency stop and reconciliation
+
+The three possible failure points (before admission, after admission but before I/O, and after provider acceptance but before local receipt persistence) cannot be treated identically. When admission is recorded, a crash must be treated conservatively as potentially submitted. Stop is not an instruction to erase pending work.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as User
+    participant C as Control API
+    participant DB as Control DB
+    participant W as Execution worker
+    participant R as Mock rail
+    participant Q as Reconciliation worker
+    participant N as Audit / notifier
+
+    W->>DB: Commit claim, attempt and current epoch
+    W->>R: Submit stable payment key + authorization
+    R->>R: Atomic acceptance / dedup and receipt persistence
+    Note over W,R: Response lost, network cut or process crashes
+    U->>C: Authenticated emergency stop
+    C->>DB: Atomically freeze scope, increment epoch, invalidate pending authorization
+    C-->>U: Frozen; admitted transactions may still finish
+    C->>N: Stop event and review status
+    Note over DB,W: Restart recovers claimed work; no new unsafe dispatch
+    W->>DB: Mark unresolved admitted attempt Unknown
+    Q->>DB: Load pending operation and exposure
+    Q->>R: Query stable provider key
+    R-->>Q: Authenticated status or inconclusive response
+    alt Confirmed captured / settled
+        Q->>DB: Apply ledger effect once and retain receipt
+        Q->>N: Notify; refund / dispute review if requested
+    else Confirmed cancellation / definitive no charge
+        Q->>DB: Terminal state; release eligible hold
+        Q->>N: Notify conclusive outcome
+    else Authorized but cancellable
+        Q->>R: Request provider-supported cancellation
+        R-->>Q: Confirmation or uncertain outcome
+        Q->>DB: Release only on verified cancellation
+    else Inconclusive
+        Q->>DB: Retain hold and case; schedule bounded status check
+        Q->>N: Alert and escalate to authorized reviewer
+    end
+    opt Authenticated delayed callback
+        R->>Q: Event ID and correlated receipt
+        Q->>DB: Verify, deduplicate and apply only legal transition
+    end
+    N-->>U: Evidence-based status and next action
+```
+
+### Diagram 06 — Communication: numbered object interactions
+
+Numbers and subnumbers indicate the order of communication phases (not the sequence diagram autonumbers); arrows are communication links between runtime collaborators, not deployment network routes. Steps 5–8 occur only for an eligible request.
+
+```mermaid
+flowchart LR
+    AG["agentClient : Agent"]
+    CTRL["controlAPI : ControlService"]
+    RES["resolver : PayeeResolver"]
+    DB[("controlDB : AuthoritativeStore")]
+    U["userUI : TrustedUI"]
+    SIGN["signer : AuthorizationService"]
+    WORK["worker : ExecutionWorker"]
+    RAIL["rail : MockPaymentAdapter"]
+    REC["reconciler : RecoveryWorker"]
+    N["notifier : NotificationService"]
+    AG -->|"1: propose(key, intent)"| CTRL
+    CTRL -->|"1.1: authenticate / dedup"| DB
+    CTRL -->|"2: verify destination"| RES
+    CTRL -->|"3: check policy / hold / risk"| DB
+    CTRL -->|"4: request exact consent if ASK"| U
+    U -->|"4.1: bound consent / reject"| CTRL
+    CTRL -->|"5: sign eligible context"| SIGN
+    SIGN -->|"5.1: recheck version / epoch"| DB
+    CTRL -->|"6: persist outbox"| DB
+    WORK -->|"7: claim + persist attempt"| DB
+    WORK -->|"8: submit same logical key"| RAIL
+    RAIL -->|"8.1: receipt or no conclusive result"| WORK
+    WORK -->|"9: evidence / Unknown"| DB
+    REC -->|"10: load uncertain attempts"| DB
+    REC -->|"10.1: query / cancel if supported"| RAIL
+    RAIL -->|"10.2: authenticated evidence"| REC
+    REC -->|"10.3: apply once"| DB
+    DB -->|"11: durable audit / notification event"| N
+    N -->|"11.1: trusted status alert"| U
+    CTRL -->|"12: scoped status on query"| AG
+```
+
+### Diagram 07 — Interaction overview: orchestration across use cases
+
+The rounded interaction references are reusable sequences. The parallel administrative control plane can intervene during an operation; a stop does not terminate the independent recovery path.
+
+```mermaid
+flowchart TD
+    INIT((Entry)) --> EVENT{"Interaction trigger"}
+    EVENT -->|User controls| MAN(["ref: identity / version mandate"])
+    MAN --> STOPQ{"Freeze or revoke?"}
+    STOPQ -->|Yes| STOP(["ref: stop fence / invalidate unsubmitted work"])
+    STOP --> REC
+    STOPQ -->|No| STATUS
+    EVENT -->|Payment proposal| PAY(["ref: Diagram 05a — intake, verification and decision"])
+    EVENT -->|Scheduled renewal| SUB(["ref: subscription due, verify price and mandate"])
+    SUB --> HIAB{"HIAB-initiated?"}
+    HIAB -->|Yes| PAY
+    HIAB -->|No| EXT(["ref: provider-side renewal / cancellation status"])
+    EXT --> STATUS
+    EVENT -->|Research / status| READ(["ref: scoped read-only tools"])
+    READ --> STATUS
+    EVENT -->|Report / restart / callback| REC(["ref: Diagram 05b — reconcile and case review"])
+    PAY --> ELIG{"Decision and outcome"}
+    ELIG -->|Denied / cancelled| STATUS
+    ELIG -->|Eligible| EXEC(["ref: signer, dispatch, receiver verification"])
+    EXEC --> UNC{"Conclusive authenticated evidence?"}
+    UNC -->|Yes| POST(["ref: post ledger effects once"])
+    UNC -->|No| REC
+    REC --> DONE{"Evidence conclusive?"}
+    DONE -->|No| CASE(["ref: retain exposure, notify, schedule / escalate"])
+    CASE --> REC
+    DONE -->|Yes| POST
+    POST --> REF{"User requests refund / dispute?"}
+    REF -->|Yes| REVIEW(["ref: provider capability, user review, linked operation"])
+    REVIEW --> STATUS
+    REF -->|No| STATUS
+    STATUS(["ref: audit, notify, display verified state"]) --> END((Exit / await event))
+```
+
+### Diagram 08 — Object: concrete synthetic transaction snapshot
+
+This is a single consistent moment **after** the synthetic mock rail accepted a ₹40 payment, but **before** HIAB received conclusive confirmation. The user-level, agent-level and mandate-level holds are separate accounting entries for the same amount, not ₹120 of actual spending. IDs and dates are illustrative. The authorization has already been used at the receiver; no actual secret, personal data or bank credential is shown.
+
+```mermaid
+flowchart TD
+    U["user01 : User<br/>tenant = tenant01"]
+    A["agent01 : Agent<br/>owner = user01; scope = propose"]
+    M["m01v3 : MandateVersion<br/>active; currency = INR<br/>perTxn = 5000; daily = 10000 paise"]
+    I["i01 : PaymentIntent<br/>amount = 4000 paise; INR<br/>payee = mockMerchant01; quote = q01"]
+    PAYEE["mockMerchant01 : VerifiedPayee<br/>destination = mockDest01"]
+    O["op01 : PaymentOperation<br/>state = Unknown; key = pay01<br/>version = 5; last confirmed = none"]
+    H1["hUser01 : BudgetHold<br/>scope = user; 4000; active"]
+    H2["hAgent01 : BudgetHold<br/>scope = agent; 4000; active"]
+    H3["hMandate01 : BudgetHold<br/>scope = mandate; 4000; active"]
+    APP["cons01 : ConsentEvidence<br/>digest = d01; approved; valid at dispatch"]
+    TOK["auth01 : AuthorizationRef<br/>digest = d01; epoch = 7; nonce = n01"]
+    AT["attempt01 : DispatchAttempt<br/>claimed; response lost"]
+    R["railPayment01 : RailRecord<br/>provider key = pay01; captured"]
+    CASE["case01 : ReconciliationCase<br/>open; query authoritative rail"]
+    EVT["evt01 : AuditEvent<br/>state = Unknown; reason = timeout"]
+    U -->|owns| A
+    U -->|owns| M
+    A -->|proposed| I
+    M -->|governs| I
+    I -->|canonical destination| PAYEE
+    O -->|binds| I
+    O -->|exposure| H1
+    O -->|exposure| H2
+    O -->|exposure| H3
+    APP -->|exact digest| I
+    TOK -->|references| APP
+    O -->|authorization reference| TOK
+    O -->|durable attempt| AT
+    AT -.->|same provider key; receipt not yet local| R
+    O -->|unresolved| CASE
+    O -->|history| EVT
+```
+
+### Diagram 09 — Component: proposed logical software architecture
+
+Solid arrows represent service interfaces or scoped dependencies. The privileged control plane is deterministic, not governed by the agent model. Logical components can be modules of a modular monolith in the MVP; separation of authority, database roles and signing keys is still required. The mock rail owns independent acceptance records.
+
+```mermaid
+flowchart TD
+    subgraph CLIENTS["Client / untrusted inputs"]
+        WEB["Trusted PWA: mandate, approval, activity, alerts, stop"]
+        LLM["AI assistant / research sources"]
+        MCP["Restricted MCP tools / typed intent client"]
+        LLM --> MCP
+    end
+    subgraph CONTROL["HIAB control plane"]
+        USERAPI["User-control API + session / step-up"]
+        INTENTAPI["Agent intent API: identity, limits, schema, dedup"]
+        ID["Identity / tenant authorization"]
+        MAND["Mandate / stop epoch service"]
+        DEST["Destination / quote verifier"]
+        POL["Deterministic policy + risk"]
+        BUD["Reservation + financial ledger"]
+        CONS["Exact-intent consent service"]
+        SUB["Subscription scheduler"]
+        READ["Scoped activity / research status"]
+        SIGN["Isolated authorization signer"]
+        OUTBOX["Durable outbox / dispatch worker"]
+        ADAPT["Capability-aware payment adapter"]
+        RECON["Receipt verifier / reconciliation + case worker"]
+        AUD["Append-only audit / checkpoint service"]
+        NOT["Durable notification service"]
+        DB[("PostgreSQL: authoritative state")]
+        CACHE[("Redis: cache / wakeup only")]
+    end
+    subgraph OUTSIDE["Independent external boundaries"]
+        IDP["Authenticator / identity provider"]
+        DIR["Verified mock directory"]
+        RAIL["Mock rail: receiver verifier, dedup, fault injection"]
+        RDB[("Rail-owned database")]
+        KMS["Protected key store"]
+        ANCHOR[("Independent audit anchor")]
+        PUSH["Web Push transport"]
+        FUTURE["Future authorized rail / AP2 integration"]
+    end
+    WEB -->|User authorization| USERAPI
+    MCP -->|Scoped agent token| INTENTAPI
+    USERAPI --> ID
+    USERAPI --> MAND
+    USERAPI --> CONS
+    USERAPI --> READ
+    USERAPI --> SUB
+    USERAPI --> RECON
+    INTENTAPI --> ID
+    INTENTAPI --> DEST
+    INTENTAPI --> POL
+    INTENTAPI --> READ
+    ID --> IDP
+    DEST --> DIR
+    POL --> MAND
+    POL --> BUD
+    POL --> CONS
+    CONS --> IDP
+    SUB --> INTENTAPI
+    POL --> SIGN
+    CONS --> SIGN
+    SIGN --> KMS
+    SIGN --> MAND
+    SIGN --> OUTBOX
+    OUTBOX --> MAND
+    OUTBOX --> ADAPT
+    ADAPT --> RAIL
+    RAIL --> RDB
+    RAIL -->|Scoped read-only epoch validation| MAND
+    RAIL -->|Authenticated callback| RECON
+    RECON --> ADAPT
+    ADAPT -.->|Future, gated| FUTURE
+    RECON --> BUD
+    BUD --> DB
+    MAND --> DB
+    CONS --> DB
+    INTENTAPI --> DB
+    SUB --> DB
+    OUTBOX --> DB
+    RECON --> DB
+    READ --> DB
+    DB -->|Committed events| AUD
+    AUD --> ANCHOR
+    DB -->|Notification outbox| NOT
+    NOT --> PUSH
+    OUTBOX --> CACHE
+    RECON --> CACHE
+    NOT --> CACHE
+```
+
+### Diagram 10 — Deployment: local mock MVP and future trust boundaries
+
+The MVP can run on one development machine via Docker Compose with separate containers, network segments and synthetic credentials. This diagram illustrates isolation and traffic direction, not a production hosting decision. Production requires approved identity, TLS, service authentication, backups, key management, monitoring and partner review. Redis does not decide monetary authority. Network restrictions must block direct agent-to-rail/signer/database access.
+
+```mermaid
+flowchart TD
+    DEV["User device: browser / passkey"]
+    AG["Agent runtime: local or hosted LLM<br/>Untrusted research network"]
+    subgraph HOST["Development host / Docker Compose — synthetic only"]
+        EDGE["Public gateway / reverse proxy<br/>TLS and request validation"]
+        subgraph APIZONE["Private control network"]
+            WEB["PWA container"]
+            API["FastAPI control service<br/>user API + scoped agent API"]
+            JOB["Workers: renewal, outbox, reconcile, notify"]
+            SEC["Isolated signer<br/>restricted service identity"]
+        end
+        subgraph DATAZONE["Restricted data network"]
+            PG[("PostgreSQL volume<br/>policy, intent, ledger, audit, outbox")]
+            REDIS[("Redis<br/>non-authoritative")]
+            KEYS["Dedicated mock key store<br/>no keys in agent environment"]
+            BACKUP[("Encrypted backups / restore tests")]
+        end
+        subgraph RAILZONE["Independent mock-provider network"]
+            MOCK["Mock rail + verifier + fault injector"]
+            RDB[("Separate rail DB / volume")]
+        end
+        OBS["Monitoring: redacted logs, metrics, alerts"]
+    end
+    IDP["Identity / passkey verification"]
+    ANCHOR[("Separately protected audit checkpoint store")]
+    PUSH["Web Push service"]
+    PARTNER["Future authorized provider<br/>not connected in MVP"]
+    DEV -->|HTTPS| EDGE
+    AG -->|HTTPS; scoped intent and read only| EDGE
+    EDGE --> WEB
+    EDGE --> API
+    WEB -->|Trusted user API| API
+    API --> IDP
+    API --> PG
+    API -->|Bound request via private service identity| SEC
+    JOB -->|Claim / evidence / ledger via scoped role| PG
+    JOB --> REDIS
+    SEC -->|Read authority / epoch via restricted role or API| PG
+    SEC --> KEYS
+    JOB -->|Authenticated adapter call| MOCK
+    MOCK --> RDB
+    MOCK -->|Scoped authoritative epoch check| API
+    MOCK -->|Signed callback over authenticated channel| API
+    PG --> BACKUP
+    RDB --> BACKUP
+    JOB --> ANCHOR
+    JOB --> PUSH
+    API --> OBS
+    JOB --> OBS
+    MOCK --> OBS
+    JOB -.->|Only after security, compliance and partner gates| PARTNER
+```
+
+### Diagram 11 — Class model: stable domain concepts (additional)
+
+A class diagram is missing from the requested set but is needed to connect the behavioral models with the data contract. This is a conceptual domain model, not a required Python class hierarchy. Association multiplicities are design constraints; one intent may have a single logical operation and multiple attempts belong to that operation.
+
+```mermaid
+classDiagram
+    class User {
+        +userId
+        +tenantId
+    }
+    class Agent {
+        +agentId
+        +scope
+        +status
+    }
+    class Mandate {
+        +mandateId
+        +activeVersion
+        +status
+        +revocationEpoch
+    }
+    class MandateVersion {
+        +version
+        +validFrom
+        +validUntil
+        +currency
+        +limits
+        +destinationRules
+    }
+    class VerifiedPayee {
+        +merchantId
+        +destinationId
+        +verificationSource
+        +verifiedAt
+    }
+    class PaymentIntent {
+        +intentId
+        +digest
+        +amountMinor
+        +currency
+        +quoteRef
+        +purpose
+    }
+    class PaymentOperation {
+        +operationId
+        +state
+        +stateVersion
+        +scopedIdempotencyKey
+        +providerKey
+    }
+    class BudgetHold {
+        +scopeId
+        +amountMinor
+        +period
+        +status
+    }
+    class ConsentEvidence {
+        +approvalId
+        +intentDigest
+        +challenge
+        +expiresAt
+        +decision
+    }
+    class AuthorizationRef {
+        +tokenId
+        +nonce
+        +audience
+        +keyId
+        +killEpoch
+        +expiresAt
+    }
+    class DispatchAttempt {
+        +attemptId
+        +admittedAt
+        +result
+    }
+    class ProviderReceipt {
+        +eventId
+        +providerRef
+        +verifiedStatus
+        +amountMinor
+    }
+    class LedgerEntry {
+        +entryId
+        +effectKey
+        +amountMinor
+        +entryType
+    }
+    class RefundOperation {
+        +refundId
+        +amountMinor
+        +providerKey
+        +state
+    }
+    class Subscription {
+        +subscriptionId
+        +priceMinor
+        +nextRenewal
+        +providerInitiated
+        +status
+    }
+    class AuditEvent {
+        +eventId
+        +actorId
+        +reasonCode
+        +previousHash
+        +eventHash
+    }
+    class Notification {
+        +notificationId
+        +eventId
+        +deliveryStatus
+    }
+    class ReconciliationCase {
+        +caseId
+        +status
+        +nextCheckAt
+    }
+    User "1" --> "0..*" Agent : owns
+    User "1" --> "0..*" Mandate : controls
+    Agent "1" --> "0..*" Mandate : scoped by
+    Mandate "1" *-- "1..*" MandateVersion
+    MandateVersion "1" --> "0..*" PaymentIntent : governs
+    Agent "1" --> "0..*" PaymentIntent : proposes
+    VerifiedPayee "1" --> "0..*" PaymentIntent : verified destination
+    PaymentIntent "1" --> "0..1" PaymentOperation : binds
+    PaymentOperation "1" *-- "0..*" BudgetHold : scope reservations
+    PaymentIntent "1" --> "0..*" ConsentEvidence : exact intent evidence
+    PaymentOperation "1" --> "0..*" AuthorizationRef : signed evidence
+    AuthorizationRef "0..*" --> "0..1" ConsentEvidence : references if required
+    PaymentOperation "1" *-- "0..*" DispatchAttempt
+    PaymentOperation "1" --> "0..*" ProviderReceipt
+    PaymentOperation "1" --> "0..*" LedgerEntry
+    PaymentOperation "1" --> "0..*" RefundOperation
+    PaymentOperation "1" --> "0..*" ReconciliationCase
+    Mandate "1" --> "0..*" Subscription
+    Subscription "0..1" --> "0..*" PaymentIntent : renewals
+    PaymentOperation "0..1" --> "0..*" AuditEvent
+    AuditEvent "1" --> "0..*" Notification
+```
+
+### Diagram 12 — Entity-relationship model: persistence (additional)
+
+This is a proposed relational model, complementary to the class diagram. Every control-plane record carries tenant ownership directly or through an enforced parent relation. Idempotency uniqueness is scoped by tenant and operation type; receipt uniqueness is scoped by provider connection. The outbox and audit streams are not substitutes for an economic ledger.
+
+```mermaid
+erDiagram
+    USER ||--o{ AGENT : owns
+    USER ||--o{ MANDATE : controls
+    AGENT ||--o{ MANDATE : scoped_to
+    MANDATE ||--|{ MANDATE_VERSION : versions
+    MANDATE_VERSION ||--o{ INTENT : governs
+    AGENT ||--o{ INTENT : proposes
+    PAYEE ||--o{ INTENT : resolves_to
+    INTENT ||--o| PAYMENT_OPERATION : binds
+    PAYMENT_OPERATION ||--o{ HOLD : reserves
+    BUDGET_SCOPE ||--o{ HOLD : constrains
+    INTENT ||--o{ CONSENT : binds
+    PAYMENT_OPERATION ||--o{ AUTH_REF : issues
+    CONSENT o|--o{ AUTH_REF : evidence
+    PAYMENT_OPERATION ||--o{ OUTBOX : schedules
+    PAYMENT_OPERATION ||--o{ ATTEMPT : records
+    PAYMENT_OPERATION ||--o{ RECEIPT : receives
+    PAYMENT_OPERATION ||--o{ LEDGER_ENTRY : posts
+    PAYMENT_OPERATION ||--o{ REFUND : links
+    PAYMENT_OPERATION ||--o{ RECON_CASE : investigates
+    MANDATE ||--o{ SUBSCRIPTION : authorizes
+    SUBSCRIPTION o|--o{ INTENT : renews
+    PAYMENT_OPERATION o|--o{ AUDIT_EVENT : traces
+    AUDIT_EVENT ||--o{ NOTIFICATION : triggers
+    USER {
+        string user_id PK
+        string tenant_id
+    }
+    MANDATE_VERSION {
+        string version_id PK
+        string mandate_id FK
+        int revocation_epoch
+        string currency
+    }
+    INTENT {
+        string intent_id PK
+        string digest
+        int amount_minor
+        string currency
+        string quote_ref
+    }
+    PAYMENT_OPERATION {
+        string operation_id PK
+        string intent_id FK
+        string request_hash
+        string scoped_key
+        string provider_key
+        string state
+        int state_version
+    }
+    HOLD {
+        string hold_id PK
+        string operation_id FK
+        string scope_id FK
+        int amount_minor
+        string period_key
+        string state
+    }
+    CONSENT {
+        string consent_id PK
+        string intent_id FK
+        string intent_digest
+        string decision
+        datetime expires_at
+    }
+    AUTH_REF {
+        string auth_id PK
+        string operation_id FK
+        string nonce
+        string key_id
+        int kill_epoch
+        datetime expires_at
+    }
+    OUTBOX {
+        string outbox_id PK
+        string operation_id FK
+        string status
+        int attempt_count
+    }
+    RECEIPT {
+        string receipt_id PK
+        string provider_event_id
+        string operation_id FK
+        string verified_status
+    }
+    LEDGER_ENTRY {
+        string entry_id PK
+        string effect_key
+        string operation_id FK
+        int amount_minor
+        string effect_type
+    }
+    AUDIT_EVENT {
+        string event_id PK
+        string actor_id
+        string prev_hash
+        string event_hash
+    }
+```
+
+### Requirements-to-model traceability
+
+Numbers refer to the diagrams above. Each requirement has at least one behavioral model and one structural or contextual view. The tests are proposed acceptance checks, not completed tests.
+
+| Requirement | Relevant diagrams | Acceptance evidence to build |
+|---|---|---|
+| FR-01 Identity and access | 02, 03, 04b, 05a, 09, 10 | Cross-tenant requests and agent privilege changes denied; independently revoke credentials. |
+| FR-02 Mandates and hierarchical policy | 02, 03, 05a, 07, 08, 11, 12 | Strictest applicable cap wins across agents, versions, time windows and currencies. |
+| FR-03 Destination verification | 02, 04a, 04b, 05a, 06, 08, 09 | Changed recipient, amount or quote cannot reuse approval; verify at sender and receiver. |
+| FR-04 Atomic reservation | 01, 02, 04b, 05a, 05b, 08, 12 | Concurrent holds never overcommit; no release on uncertain charge; refund accounting reconciles. |
+| FR-05 Ask-or-go and risk | 02, 03, 05a, 07, 09 | Risk only restricts; unverified destinations and hard failures are denied regardless of score. |
+| FR-06 Exact consent and signed authorization | 01, 02, 03, 05a, 06, 08, 09, 10, 11 | Reject stale, altered, replayed and wrong-audience artifacts; no access to signing keys by agent. |
+| FR-07 Durable execution and reconciliation | 01, 02, 04b, 05a, 05b, 06, 08, 12 | Kill process after receiver accepts but before receipt is stored; reconcile with no duplicate debit. |
+| FR-08 Emergency stop and recovery | 01, 03, 05b, 07, 09, 10 | Freeze concurrent operation admission; retain possible in-flight exposure; reactivation requires fresh consent. |
+| FR-09 Tamper-evident activity | 03, 04b, 06, 09, 10, 11, 12 | Denials and changes are durable; checkpoint verification detects tampering; redact sensitive material. |
+| FR-10 Alerts and unauthorized-transaction reports | 02, 03, 04a, 04b, 05b, 07, 09, 12 | Dedup alerts, show unknown honestly, and require authenticated actions from alerts. |
+| FR-11 Subscription lifecycle | 03, 04b, 07, 09, 11, 12 | Fresh renewal authorization; stop pauses HIAB renewals; external cancellation needs confirmation. |
+| FR-12 Research and assistant | 03, 04a, 04b, 07, 09, 10 | Prompt injection and source substitution cannot change policy, payee or privileges. |
+| FR-13 Integrations and boundaries | 04a, 05a, 05b, 06, 09, 10 | Independent rail verifier, signed callbacks, provider capability checks and fault injection; mock-only. |
+| Non-functional security and resilience | 04b, 05b, 09, 10, 12 | TLS, protected keys, tenant isolation, redaction, bounded queues, restore drills, monitoring and audit integrity. |
+
+### Design review: missing decisions and proposed safeguards
+
+The baseline requirements are strong but do not yet fully specify several implementation contracts. Treat these as **proposed decisions for team review**, not implemented capabilities or production guarantees.
+
+| Gap / questionable assumption | Recommended decision and verification |
+|---|---|
+| **Rollback of money after a crash** | Separate unsubmitted cancellation, provider cancellation, confirmed failure, unknown, settlement and linked refunds. Crash at each persistence/network boundary; retain exposure until evidence is conclusive. |
+| **Kill switch guarantees** | Define the linearization point for local admission, atomically fence it with the authoritative stop epoch, and independently validate at the mock receiver. Already admitted work can complete; do not claim a stop guarantees reversal or that a live provider supports fencing. |
+| **Ambiguous or duplicate submission** | Separate logical request key from transport attempt ID; bind a canonical request hash; record claim before network I/O. Receiver key/nonce and effect posting are atomic. A verified duplicate may return a prior result even if the original token expired; it must never authorize a fresh effect or expose data to an unauthenticated caller. |
+| **Budget windows and refund credits** | Choose timezone, attribution of outstanding holds across windows, cumulative capture/refund limits and whether refund credit replenishes spending capacity. Default to conservative exposure and no automatic replenishment until the rule is agreed. Test period boundary and concurrent renewals. |
+| **Human approval freshness and revoked authority** | Bind user assertion to challenge, intent digest, mandate version, epoch, expiry and principal; only trusted UI may approve. Explicitly define policy on concurrent approval, edited intent, expired authorization, and reactivation. No old token grants new authority. |
+| **Risk and policy availability** | Use explainable deterministic signals first; deny unavailable hard controls. If the risk service is mandatory, fail closed or require fresh human approval only where all hard checks pass and policy explicitly allows that fallback. |
+| **Provider capabilities and reconciliation SLA** | Require an explicit matrix for direct capture, authorization/capture, idempotency retention, query consistency, signed callbacks, cancellation, partial refund and dispute support. Define bounded polling, unresolved case ownership and manual escalation. Never infer a capability from a mock success. |
+| **Notification outage and abuse** | Persist alert and delivery state with event ID; deduplicate, throttle and retry delivery. Notification channels are informational; MFA/approval occurs in the trusted interface only. Agent request quotas cannot disable durable recovery. |
+| **Merchant verification freshness** | Record trusted resolver source, timestamp, quote expiry and canonical destination evidence. Verify receiver-side equality and re-resolve before signing/dispatch if stale. An untrusted agent-supplied identifier is not verification. |
+| **Data retention, audit and identity** | Specify tenant isolation (including cache keys, queue messages and internal service auth), redact tokens/PII, independently checkpoint audit, protect keys, define retention/erasure and access review. Restore tests must include both databases and reconciliation. |
+| **Reliable authorization versus over-engineering** | A modular monolith with transactional PostgreSQL and a separately isolated mock rail/signer is enough for the MVP. Establish explicit contracts for signer and dispatch admission first; avoid adding microservices or ML before proving core invariants. |
+| **Subscription control limits** | Distinguish HIAB-initiated renewal from provider-initiated recurring payment. Record cancellation request vs verified confirmation; a stopped local agent cannot stop an externally scheduled debit without provider support. |
+| **MVP gates and operational ownership** | Add user approval/stop/recovery tests before enabling any autonomous execution, even in the mock. Assign owners for identity, ledger, rail simulation, security, UX and operations; use synthetic data only until separate production gates are met. |
+
+**Decisions required before implementation:** select a canonical serialization and digest algorithm; define identity/session and tenant boundaries; approve the transition table (including partial capture/refund policy and callback ordering); specify monetary windows, hold expiry and exposure accounting; choose authoritative audit-anchor and key storage; establish provider capability and failure contracts; define approval expiry, notification escalation, operational service levels and incident/restore objectives. Treat partial capture, fees, foreign exchange, split tender, chargebacks and real external recurring mandates as out of MVP scope unless their corresponding ledger and provider contracts are modeled and tested.
+
+The diagrams themselves are intentionally technology-neutral where implementation choices are unresolved. See [GitHub's Mermaid rendering guide](https://docs.github.com/en/get-started/writing-on-github/working-with-advanced-formatting/creating-diagrams) for viewing the inline diagrams.
 
 ## Security and threat model
 
@@ -318,7 +1237,7 @@ HIAB/
 |---|---|
 | 0 | Finalize scope, threat model, trust boundaries, invariants and state transitions. |
 | 1 | Implement identity scaffolding, mandate versions, independent mock payees, deterministic policy and atomic budget reservations; pass concurrency and policy tests. |
-| 2 | Build signing and mock-rail verification, idempotency, durable dispatch and reconciliation; pass crash/replay/callback tests. |
+| 2 | Build signing and mock-rail verification, idempotency, durable dispatch and reconciliation; pass crash/replay/callback tests. Keep dispatch disabled by default until the Phase 3 approval and stop gates pass. |
 | 3 | Implement exact-intent human approvals, emergency stop, audit ledger, secure notifications and user interface; pass revocation and authorization tests. |
 | 4 | Add subscription management, financial research and the chatbot using restricted tools; perform adversarial prompt-injection tests. |
 | 5 | Assess AP2 integration, privacy, partner requirements, threat-model updates and independent security review. |
